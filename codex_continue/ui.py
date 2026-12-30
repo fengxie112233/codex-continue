@@ -19,18 +19,24 @@ import tkinter as tk
 from typing import Any
 from uuid import uuid4
 
-from . import APP_NAME
+from . import APP_NAME, APP_VERSION
+from .arbiter import TaskArbiter
 from .catalog import build_catalog, is_thread_writer_locked
 from .codex_client import CodexClient
 from .engine import ACTIVE_STATES, TERMINAL_STATES, ContinueEngine, RunConfig
 from .power_guard import DEFAULT_REASON as POWER_GUARD_REASON
 from .power_guard import WindowsPowerGuard
 from .quota import QuotaSnapshot, RateWindow
+from .refresh import RefreshConfig, RefreshEngine
 from .settings import (
     FIXED_PROMPT,
     GOAL_PROMPT,
+    REFRESH_PROMPT,
+    REFRESH_WINDOW_END,
+    REFRESH_WINDOW_START,
     SETTINGS_VERSION,
     SettingsStore,
+    normalize_clock_text,
 )
 from .timeutil import (
     BJT,
@@ -270,6 +276,37 @@ class CodexContinueApp:
         "error": "error",
     }
 
+    REFRESH_STATE_META = {
+        "idle": ("#94A3B8", "未启动"),
+        "starting": ("#3B82F6", "正在连接"),
+        "waiting_window": ("#64748B", "等待刷新时段"),
+        "waiting_continuation": ("#7C3AED", "续航优先 · 已让位"),
+        "waiting_weekly": ("#7C3AED", "等待周重置交接"),
+        "checking_window": ("#2563EB", "核对计时"),
+        "waiting_quota": ("#D97706", "等待额度"),
+        "waiting_refresh": ("#D97706", "等待 5 小时刷新"),
+        "cooldown": ("#0EA5E9", "刷新间隔等待"),
+        "waiting_retry": ("#D97706", "稍后重试"),
+        "sending": ("#2563EB", "正在唤醒"),
+        "stopped": ("#64748B", "已停止"),
+        "error": ("#DC2626", "出错"),
+    }
+
+    REFRESH_LEVEL_FOR_STATE = {
+        "starting": "info",
+        "waiting_window": "info",
+        "waiting_continuation": "info",
+        "waiting_weekly": "info",
+        "checking_window": "info",
+        "waiting_quota": "warning",
+        "waiting_refresh": "info",
+        "cooldown": "info",
+        "waiting_retry": "warning",
+        "sending": "info",
+        "stopped": "warning",
+        "error": "error",
+    }
+
     def __init__(self, root: tk.Tk, *, auto_start: bool = False):
         self.root = root
         self._auto_start_requested = bool(auto_start)
@@ -298,6 +335,33 @@ class CodexContinueApp:
         self._config_locked: bool | None = None
         self._quota_snapshot: QuotaSnapshot | None = None
         self._power_guard: WindowsPowerGuard | None = None
+        self._arbiter = TaskArbiter()
+        self._refresh_engine: RefreshEngine | None = None
+        self._refresh_window: tk.Toplevel | None = None
+        self._refresh_threads: list[dict[str, Any]] = []
+        self._refresh_selected_thread: dict[str, Any] | None = None
+        self._refresh_active_thread_id: str | None = None
+        self._refresh_active_thread_title = ""
+        self._refresh_state = "idle"
+        self._refresh_state_message = "选择专用聊天。平时点“每日唤醒”，要先用完本周额度则点“周重置后接手”。"
+        self._refresh_state_data: dict[str, Any] = {}
+        self._refresh_last_ping_at = float(self.settings.get("refresh_last_ping_at") or 0.0)
+        self._refresh_reset_hint = ""
+        try:
+            recent = self._store.load_ping()
+            if recent:
+                self._refresh_last_ping_at = recent[0]
+        except (ValueError, OSError, OverflowError):
+            self._refresh_reset_hint = " · 冷却记录异常，启动前请核对"
+        self._refresh_completed = 0
+        self._refresh_last_logged_state: tuple[str, str] | None = None
+        self._refresh_log_handle: Any = None
+        self._refresh_log_path: Path | None = None
+        self._refresh_config_locked: bool | None = None
+        self.refresh_thread_combo: ttk.Combobox | None = None
+        self.refresh_prompt_entry: tk.Entry | None = None
+        self.refresh_start_entry: tk.Entry | None = None
+        self.refresh_end_entry: tk.Entry | None = None
 
         self._setup_window()
         self._setup_variables()
@@ -312,7 +376,7 @@ class CodexContinueApp:
 
     # ------------------------------------------------------------------ window/style
     def _setup_window(self) -> None:
-        self.root.title(APP_NAME)
+        self.root.title(f"{APP_NAME}  v{APP_VERSION}")
         self.root.configure(bg=BG)
         try:
             icon_path = Path(__file__).resolve().parent.parent / "assets" / "codex_continue.ico"
@@ -396,6 +460,15 @@ class CodexContinueApp:
         self.auto_var = tk.IntVar(value=1 if s["autonomous_no_approval"] else 0)
         self.prevent_shutdown_var = tk.IntVar(value=1 if s.get("prevent_shutdown", True) else 0)
         self.power_status_var = tk.StringVar(value="防关机/睡眠保护：初始化中…")
+        self.refresh_thread_var = tk.StringVar(value="")
+        self.refresh_prompt_var = tk.StringVar(value=str(s.get("refresh_prompt") or REFRESH_PROMPT))
+        self.refresh_start_var = tk.StringVar(value=str(s.get("refresh_window_start") or REFRESH_WINDOW_START))
+        self.refresh_end_var = tk.StringVar(value=str(s.get("refresh_window_end") or REFRESH_WINDOW_END))
+        self.refresh_status_var = tk.StringVar(value="未启动")
+        self.refresh_message_var = tk.StringVar(value=self._refresh_state_message)
+        self.refresh_stats_var = tk.StringVar(value="累计唤醒 0 次")
+        self.refresh_last_ping_var = tk.StringVar(value="上次唤醒：尚未发送")
+        self.refresh_next_var = tk.StringVar(value="")
         self.project_var = tk.StringVar(value=s.get("project_filter") or "全部项目")
         self.search_var = tk.StringVar(value=s.get("search") or "")
         self.mode_hint_var = tk.StringVar(value="")
@@ -652,16 +725,20 @@ class CodexContinueApp:
             button.pack(side="left", padx=(0, 4))
             self.quick_buttons.append(button)
 
+        weekly_row = tk.Frame(inner, bg=CARD)
+        weekly_row.grid(row=9, column=0, sticky="ew")
         self.weekly_check = tk.Checkbutton(
-            inner, text="周可用额度恢复至 100% 时结束（周额度曾被消耗后生效）", variable=self.weekly_stop_var,
+            weekly_row, text="周额度重置时结束续航", variable=self.weekly_stop_var,
             bg=CARD, activebackground=CARD, fg=TEXT, selectcolor=CARD, font=(FONT, 9), highlightthickness=0, bd=0,
             anchor="w", padx=0, pady=2, cursor="hand2",
         )
-        self.weekly_check.grid(row=9, column=0, sticky="ew")
+        self.weekly_check.pack(side="left")
+        self.weekly_only_btn = FlatButton(weekly_row, "仅按周重置结束", self._weekly_only, "mini")
+        self.weekly_only_btn.pack(side="left", padx=(12, 0))
         self.weekly_hint = tk.Label(
             inner,
-            text="开始时周额度若本来就是 100%，不会立刻结束；一旦观察到周额度被消耗，之后回到 100% 就自动停止。"
-            "5 小时额度用完只会等待刷新，不会结束任务。",
+            text="5 小时额度用完会等待。选“仅按周重置结束”会取消固定截止。"
+            "需要交接时，在小窗选择“周重置后接手”。",
             bg=CARD, fg=TEXT_MUTED, font=(FONT, 8), anchor="w", justify="left", wraplength=560,
         )
         self.weekly_hint.grid(row=10, column=0, sticky="ew", padx=(23, 0), pady=(0, 6))
@@ -715,6 +792,8 @@ class CodexContinueApp:
             cursor="hand2",
         )
         self.power_check.pack(side="left", padx=(0, 14))
+        self.refresh_open_btn = FlatButton(info, "5 小时刷新小窗", self._open_refresh_window, "mini")
+        self.refresh_open_btn.pack(side="left", padx=(0, 14))
         self.detail_status_label = tk.Label(info, text="", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9), anchor="w")
         self.detail_status_label.pack(side="left")
         self.countdown_label = tk.Label(info, text="", bg=CARD, fg=ACCENT_DARK, font=(FONT, 9, "bold"))
@@ -762,6 +841,7 @@ class CodexContinueApp:
             (self.stop_date_entry, "normal"),
             (self.stop_time_entry, "normal"),
             (self.weekly_check, "normal"),
+            (self.weekly_only_btn, "button"),
         ]
         self._config_widgets.extend((button, "button") for button in self.quick_buttons)
 
@@ -810,6 +890,12 @@ class CodexContinueApp:
         self._prompts[self._editor_mode] = value
         return value.strip()
 
+    def _weekly_only(self) -> None:
+        self.stop_time_var.set(0)
+        self.weekly_stop_var.set(1)
+        self._update_stats()
+        self._append_log("已取消固定截止。主任务会在周额度重置时结束，5 小时额度耗尽仅等待。")
+
     def _quick_stop(self, seconds: int) -> None:
         # 输入框只精确到分钟：向上取整，保证“+1时”永远不会比现在+1小时更早。
         target_ts = math.ceil((time.time() + seconds) / 60.0) * 60.0
@@ -852,7 +938,7 @@ class CodexContinueApp:
                 text=f"固定结束：北京时间 {fmt_bjt(stop_ts)}"
             )
         elif self.weekly_stop_var.get():
-            self.detail_status_label.configure(text="结束条件：周可用额度恢复至 100%（无固定结束时间）")
+            self.detail_status_label.configure(text="结束条件：仅周额度重置")
         else:
             self.detail_status_label.configure(text="固定结束未启用")
 
@@ -914,6 +1000,7 @@ class CodexContinueApp:
         self.weekly_card.refresh_time(now)
         self.countdown_label.configure(text=self._countdown_text(now))
         self._update_stats()
+        self._update_refresh_countdown(now)
 
     def _handle_ui_message(self, kind: str, payload: Any) -> None:
         if kind == "connected":
@@ -924,6 +1011,8 @@ class CodexContinueApp:
             self._on_load_error(payload)
         elif kind == "engine":
             self._on_engine_event(payload)
+        elif kind == "refresh":
+            self._on_refresh_event(payload)
 
     # ------------------------------------------------------------------ connect/load
     def _set_connection(self, text: str, color: str) -> None:
@@ -1120,7 +1209,7 @@ class CodexContinueApp:
             self.tree.insert("", "end", iid=iid, values=("", "没有符合条件的聊天", ""))
         self._visible_by_iid = by_id
         target_id = preferred_id if preferred_id in by_id and preferred_id != "__empty__" else None
-        if target_id is None and visible:
+        if target_id is None and visible and not preferred_id:
             target_id = str(visible[0]["id"])
         if target_id:
             self.tree.selection_set(target_id)
@@ -1129,6 +1218,8 @@ class CodexContinueApp:
             self._select_thread(by_id[target_id])
         else:
             self._select_thread(None)
+        self._update_refresh_thread_choices()
+        self._update_refresh_ui()
         self._refresh_buttons()
 
     def _on_filter_change(self, *_args: Any) -> None:
@@ -1212,7 +1303,7 @@ class CodexContinueApp:
         state = self._state
         active = state in UI_ACTIVE_STATES
         connected = self.client is not None and self.client.alive
-        can_start = connected and not self._loading and not active and self.selected_thread is not None
+        can_start = connected and not self._loading and not active and self.selected_thread is not None and not self._arbiter.blocked
         self.start_btn.set_enabled(can_start)
         if state == "paused":
             self.pause_btn.configure(text="继续")
@@ -1235,11 +1326,38 @@ class CodexContinueApp:
     def _on_start(self) -> None:
         if self._state in UI_ACTIVE_STATES or self._loading:
             return
+        if self._arbiter.blocked:
+            messagebox.showwarning("轮次结束未确认", self._arbiter.blocked, parent=self.root)
+            return
+        self._arbiter.reserve_continuation(True)
+        try:
+            self._start_validated()
+        finally:
+            self._arbiter.reserve_continuation(False)
+
+    def _start_validated(self) -> None:
+        if self._state in UI_ACTIVE_STATES or self._loading:
+            return
         if self.client is None or not self.client.alive:
             messagebox.showwarning("尚未连接 Codex", "Codex 还没有连接成功。请先点击“刷新数据”重试。", parent=self.root)
             return
         if self.selected_thread is None:
             messagebox.showwarning("请选择聊天", "请先在上方列表中选择一个固定聊天。", parent=self.root)
+            return
+        refresh_running = self._refresh_engine is not None and not self._refresh_engine.finished
+        if (
+            refresh_running
+            and self._refresh_active_thread_id
+            and str(self.selected_thread.get("id")) == str(self._refresh_active_thread_id)
+        ):
+            self._append_log("刷新任务正在使用这个聊天；续航任务尚未启动。请改选其他聊天或先停止刷新任务。", "warning")
+            messagebox.showwarning(
+                "聊天占用冲突",
+                "刷新任务正在使用这个固定聊天。\n\n"
+                "同一个聊天同一时间只允许一个写入进程，而且两个任务必须相互独立。\n"
+                "请先在“5 小时刷新小窗”停止刷新任务，或在主窗口选择另一个聊天后再开始。",
+                parent=self.root,
+            )
             return
         if self._selected_thread_locked_external():
             title = str(self.selected_thread.get("title") or "这条聊天")
@@ -1270,8 +1388,12 @@ class CodexContinueApp:
             return
         stop_enabled = bool(self.stop_time_var.get())
         weekly_enabled = bool(self.weekly_stop_var.get())
+        if refresh_running and getattr(self._refresh_engine, "waiting_for_weekly", False) and not weekly_enabled:
+            messagebox.showwarning("周交接尚未就绪", "小窗正在等周重置。请启用“周额度重置时结束续航”，"
+                                   "或先停止小窗的交接任务。", parent=self.root)
+            return
         if not stop_enabled and not weekly_enabled:
-            messagebox.showwarning("至少启用一个结束条件", "请启用“北京时间到期”或“周可用额度恢复至 100%”，否则任务没有自动结束条件。", parent=self.root)
+            messagebox.showwarning("至少启用一个结束条件", "请启用“北京时间到期”或“周额度重置时结束续航”，否则任务没有自动结束条件。", parent=self.root)
             return
         stop_at: float | None = None
         if stop_enabled:
@@ -1281,12 +1403,12 @@ class CodexContinueApp:
                 messagebox.showwarning("结束时间格式不正确", "请用北京时间填写日期（YYYY-MM-DD）和时间（HH:MM）。", parent=self.root)
                 return
             if stop_at is None or stop_at <= time.time() + 1:
-                messagebox.showwarning("结束时间已过", "固定结束时间必须晚于当前北京时间。可以点击“+1时”等按钮快速设置。", parent=self.root)
+                messagebox.showwarning("结束时间已过", "请设未来时间。如需用到本周结束，点“仅按周重置结束”取消旧截止时间。", parent=self.root)
                 return
         if weekly_enabled:
             weekly_window = self._quota_snapshot.weekly if self._quota_snapshot is not None else None
             if weekly_window is None:
-                messagebox.showwarning("缺少周额度", "当前没有读到周额度，因此无法启用“周额度恢复至 100% 时结束”。请先刷新数据，或取消勾选该结束条件。", parent=self.root)
+                messagebox.showwarning("缺少周额度", "当前没有读到周额度，因此无法启用“周额度重置时结束续航”。请先刷新数据，或取消勾选该结束条件。", parent=self.root)
                 return
         thread = self.selected_thread
         config = RunConfig(
@@ -1306,7 +1428,12 @@ class CodexContinueApp:
         self._last_state_key = None
         self._last_logged_state_key = None
         self._append_log("──────── 开始新的自动继续任务 ────────", "info")
-        engine = ContinueEngine(self.client, config, lambda event: self._ui_queue.put(("engine", event)))
+        engine = ContinueEngine(
+            self.client,
+            config,
+            lambda event: self._ui_queue.put(("engine", event)),
+            arbiter=self._arbiter,
+        )
         self.engine = engine
         self._set_ui_state(
             "starting",
@@ -1347,6 +1474,617 @@ class CodexContinueApp:
         self.pause_btn.set_enabled(False)
         self.stop_btn.set_enabled(False)
         self._append_log("已请求停止；如当前有轮次在执行，会立即请求中断。", "warning")
+
+    # ------------------------------------------------------------------ refresh window
+    def _open_refresh_window(self) -> None:
+        win = self._refresh_window
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self._refresh_window = win
+        win.title("5 小时额度刷新 · " + APP_NAME)
+        win.configure(bg=BG)
+        try:
+            icon_path = Path(__file__).resolve().parent.parent / "assets" / "codex_continue.ico"
+            if icon_path.exists() and os.name == "nt":
+                win.iconbitmap(str(icon_path))
+        except tk.TclError:
+            pass
+        geometry = str(self.settings.get("refresh_geometry") or "")
+        if geometry:
+            win.geometry(geometry)
+        else:
+            try:
+                self.root.update_idletasks()
+                x = self.root.winfo_x() + max(0, (self.root.winfo_width() - 720) // 2)
+                y = self.root.winfo_y() + 70
+                x = max(0, min(x, self.root.winfo_screenwidth() - 740))
+                y = max(0, min(y, self.root.winfo_screenheight() - 700))
+                win.geometry(f"720x680+{x}+{y}")
+            except tk.TclError:
+                win.geometry("720x680")
+        win.minsize(680, 620)
+        win.protocol("WM_DELETE_WINDOW", self._hide_refresh_window)
+
+        header = tk.Frame(win, bg="#101A34", height=72)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        left = tk.Frame(header, bg="#101A34")
+        left.pack(side="left", padx=18, pady=11)
+        tk.Label(left, text="5 小时额度刷新", bg="#101A34", fg="#FFFFFF", font=(FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(
+            left,
+            text="只在设定时段发送  ·  主任务始终优先",
+            bg="#101A34",
+            fg="#B8C7EB",
+            font=(FONT, 8),
+        ).pack(anchor="w")
+        right = tk.Frame(header, bg="#101A34")
+        right.pack(side="right", padx=18)
+        self.refresh_header_dot = tk.Label(right, text="●", bg="#101A34", fg="#94A3B8", font=(FONT, 11))
+        self.refresh_header_dot.pack(side="left")
+        self.refresh_header_state = tk.Label(
+            right,
+            textvariable=self.refresh_status_var,
+            bg="#101A34",
+            fg="#FFFFFF",
+            font=(FONT, 9, "bold"),
+        )
+        self.refresh_header_state.pack(side="left", padx=(3, 0))
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+
+        status_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        status_card.pack(fill="x")
+        status_top = tk.Frame(status_card, bg=CARD)
+        status_top.pack(fill="x", padx=14, pady=(10, 2))
+        self.refresh_status_dot = tk.Label(status_top, text="●", bg=CARD, fg="#94A3B8", font=(FONT, 11))
+        self.refresh_status_dot.pack(side="left")
+        self.refresh_status_label = tk.Label(
+            status_top, textvariable=self.refresh_status_var, bg=CARD, fg=TEXT, font=(FONT, 10, "bold")
+        )
+        self.refresh_status_label.pack(side="left", padx=(3, 0))
+        self.refresh_stats_label = tk.Label(
+            status_top, textvariable=self.refresh_stats_var, bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 8)
+        )
+        self.refresh_stats_label.pack(side="right")
+        self.refresh_message_label = tk.Label(
+            status_card,
+            textvariable=self.refresh_message_var,
+            bg=CARD,
+            fg=TEXT_SECONDARY,
+            font=(FONT, 9),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        )
+        self.refresh_message_label.pack(fill="x", padx=14, pady=(1, 2))
+        self.refresh_last_ping_label = tk.Label(
+            status_card,
+            textvariable=self.refresh_last_ping_var,
+            bg=CARD,
+            fg=TEXT_SECONDARY,
+            font=(FONT, 8),
+            anchor="w",
+        )
+        self.refresh_last_ping_label.pack(fill="x", padx=14)
+        self.refresh_next_label = tk.Label(
+            status_card,
+            textvariable=self.refresh_next_var,
+            bg=CARD,
+            fg=ACCENT_DARK,
+            font=(FONT, 8, "bold"),
+            anchor="w",
+        )
+        self.refresh_next_label.pack(fill="x", padx=14, pady=(0, 9))
+
+        settings_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        settings_card.pack(fill="x", pady=(10, 0))
+        settings_inner = tk.Frame(settings_card, bg=CARD)
+        settings_inner.pack(fill="x", padx=14, pady=10)
+        tk.Label(settings_inner, text="刷新设置", bg=CARD, fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w")
+
+        chat_row = tk.Frame(settings_inner, bg=CARD)
+        chat_row.pack(fill="x", pady=(7, 1))
+        tk.Label(chat_row, text="刷新聊天", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9), width=10, anchor="w").pack(side="left")
+        self.refresh_thread_combo = ttk.Combobox(
+            chat_row, textvariable=self.refresh_thread_var, state="readonly", width=56
+        )
+        self.refresh_thread_combo.pack(side="left", fill="x", expand=True)
+        self.refresh_thread_combo.bind("<<ComboboxSelected>>", self._on_refresh_thread_selected)
+        tk.Label(
+            settings_inner,
+            text="请手动选择无待办事项的专用聊天。唤醒是普通消息，可能消耗周额度。",
+            bg=CARD,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            anchor="w",
+        ).pack(fill="x", padx=(76, 0), pady=(0, 4))
+
+        prompt_row = tk.Frame(settings_inner, bg=CARD)
+        prompt_row.pack(fill="x", pady=(3, 1))
+        tk.Label(prompt_row, text="唤醒词", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9), width=10, anchor="w").pack(side="left")
+        self.refresh_prompt_entry = self._make_entry(prompt_row, self.refresh_prompt_var, width=24, justify="left")
+        self.refresh_prompt_entry.pack(side="left", ipady=4)
+        tk.Label(
+            prompt_row,
+            text="默认“叮咚鸡”；会作为一条普通消息发送到刷新聊天",
+            bg=CARD,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+        ).pack(side="left", padx=(8, 0))
+
+        time_row = tk.Frame(settings_inner, bg=CARD)
+        time_row.pack(fill="x", pady=(6, 1))
+        tk.Label(time_row, text="每日刷新时段", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9), width=10, anchor="w").pack(side="left")
+        self.refresh_start_entry = self._make_entry(time_row, self.refresh_start_var, width=6)
+        self.refresh_start_entry.pack(side="left", ipady=4)
+        tk.Label(time_row, text="至", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9)).pack(side="left", padx=6)
+        self.refresh_end_entry = self._make_entry(time_row, self.refresh_end_var, width=6)
+        self.refresh_end_entry.pack(side="left", ipady=4)
+        tk.Label(time_row, text="（北京时间）", bg=CARD, fg=TEXT_SECONDARY, font=(FONT, 9)).pack(side="left", padx=(6, 0))
+        tk.Label(
+            settings_inner,
+            text="未开始计时就唤醒一次。若已在计时，等到重置后复查。重置时间达到或晚于时段终点，就跳过本次。支持跨午夜。",
+            bg=CARD,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", padx=(76, 0), pady=(0, 4))
+        tk.Label(
+            settings_inner,
+            text="每日唤醒按上方时段工作。周重置后接手会先等主任务因换周结束，再按同一时段每日唤醒。"
+            "主任务运行、暂停或等待时，小窗都让位。",
+            bg=CARD,
+            fg=ACCENT_DARK,
+            font=(FONT, 8),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x", padx=(76, 0), pady=(0, 7))
+
+        buttons = tk.Frame(settings_inner, bg=CARD)
+        buttons.pack(fill="x", pady=(2, 0))
+        self.refresh_start_btn = FlatButton(buttons, "每日唤醒", self._on_refresh_start, "primary")
+        self.refresh_start_btn.pack(side="left")
+        self.refresh_handoff_btn = FlatButton(buttons, "周重置后接手",
+                                             lambda: self._on_refresh_start(after_weekly=True), "soft")
+        self.refresh_handoff_btn.pack(side="left", padx=(8, 0))
+        self.refresh_stop_btn = FlatButton(buttons, "停止刷新任务", self._on_refresh_stop, "danger")
+        self.refresh_stop_btn.pack(side="left", padx=(8, 0))
+        self.refresh_hide_btn = FlatButton(buttons, "隐藏并继续", self._hide_refresh_window, "soft")
+        self.refresh_hide_btn.pack(side="right")
+
+        log_title = tk.Label(body, text="刷新日志（只读）", bg=BG, fg=TEXT_SECONDARY, font=(FONT, 9, "bold"), anchor="w")
+        log_title.pack(fill="x", pady=(10, 4))
+        console_frame = tk.Frame(body, bg=CONSOLE_BG)
+        console_frame.pack(fill="both", expand=True)
+        self.refresh_log_text = tk.Text(
+            console_frame,
+            height=8,
+            wrap="word",
+            bg=CONSOLE_BG,
+            fg="#CBD5E1",
+            insertbackground="#FFFFFF",
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            font=(FONT, 9),
+            padx=10,
+            pady=8,
+            state="disabled",
+            cursor="arrow",
+        )
+        self.refresh_log_text.pack(side="left", fill="both", expand=True)
+        refresh_scroll = ttk.Scrollbar(console_frame, orient="vertical", command=self.refresh_log_text.yview)
+        self.refresh_log_text.configure(yscrollcommand=refresh_scroll.set)
+        refresh_scroll.pack(side="right", fill="y")
+        self.refresh_log_text.tag_configure("time", foreground="#64748B")
+        self.refresh_log_text.tag_configure("info", foreground="#CBD5E1")
+        self.refresh_log_text.tag_configure("success", foreground="#5EEAD4")
+        self.refresh_log_text.tag_configure("warning", foreground="#FCD34D")
+        self.refresh_log_text.tag_configure("error", foreground="#FCA5A5")
+        self.refresh_log_text.tag_configure("reply", foreground="#93C5FD")
+
+        self._refresh_config_widgets: list[tuple[tk.Misc, str]] = [
+            (self.refresh_thread_combo, "readonly"),
+            (self.refresh_prompt_entry, "normal"),
+            (self.refresh_start_entry, "normal"),
+            (self.refresh_end_entry, "normal"),
+        ]
+        self._refresh_config_locked = None
+        self._update_refresh_thread_choices()
+        self._set_refresh_config_enabled(True)
+        self._update_refresh_ui()
+        self._update_refresh_countdown(time.time())
+
+    def _hide_refresh_window(self) -> None:
+        win = self._refresh_window
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self.settings["refresh_geometry"] = win.geometry()
+                    win.withdraw()
+            except tk.TclError:
+                pass
+        self._save_settings()
+
+    def _refresh_thread_label(self, thread: dict[str, Any]) -> str:
+        title = str(thread.get("title") or "未命名聊天").strip()
+        if len(title) > 34:
+            title = title[:33] + "…"
+        project = str(thread.get("project") or "未归类")
+        thread_id = str(thread.get("id") or "")
+        return f"[{project}] {title} · {thread_id[:8]}…{thread_id[-6:]}"
+
+    def _update_refresh_thread_choices(self, preferred_id: str | None = None) -> None:
+        self._refresh_threads = list(self.threads)
+        labels = [self._refresh_thread_label(thread) for thread in self._refresh_threads]
+        desired_id = ""
+        if self._refresh_active_thread_id:
+            desired_id = str(self._refresh_active_thread_id)
+        elif preferred_id:
+            desired_id = str(preferred_id)
+        elif self._refresh_selected_thread is not None:
+            desired_id = str(self._refresh_selected_thread.get("id") or "")
+        elif self.settings.get("refresh_thread_confirmed") and self.settings.get("refresh_thread_id"):
+            desired_id = str(self.settings.get("refresh_thread_id"))
+        index = -1
+        for i, thread in enumerate(self._refresh_threads):
+            if desired_id and str(thread.get("id")) == desired_id:
+                index = i
+                break
+        if index >= 0:
+            self._refresh_selected_thread = self._refresh_threads[index]
+            label = labels[index]
+        else:
+            self._refresh_selected_thread = None
+            label = "请重新选择专用聊天（原聊天不在列表中）" if desired_id else "请选择一条专用聊天"
+        combo = self.refresh_thread_combo
+        if combo is not None:
+            try:
+                if combo.winfo_exists():
+                    combo.configure(values=tuple(labels))
+                    self.refresh_thread_var.set(label)
+                    if index >= 0:
+                        combo.current(index)
+            except tk.TclError:
+                pass
+
+    def _on_refresh_thread_selected(self, _event: Any = None) -> None:
+        combo = self.refresh_thread_combo
+        if combo is None:
+            return
+        try:
+            index = int(combo.current())
+        except (tk.TclError, ValueError):
+            return
+        if 0 <= index < len(self._refresh_threads):
+            self._refresh_selected_thread = self._refresh_threads[index]
+            self._update_refresh_ui()
+
+    def _set_refresh_config_enabled(self, enabled: bool) -> None:
+        if self._refresh_config_locked == enabled:
+            return
+        self._refresh_config_locked = enabled
+        for widget, kind in getattr(self, "_refresh_config_widgets", []):
+            try:
+                if kind == "readonly":
+                    widget.configure(state="readonly" if enabled else "disabled")
+                else:
+                    widget.configure(state="normal" if enabled else "disabled")
+            except tk.TclError:
+                pass
+
+    def _update_refresh_ui(self) -> None:
+        state = self._refresh_state
+        color, short = self.REFRESH_STATE_META.get(state, ("#64748B", state))
+        running = self._refresh_engine is not None and not self._refresh_engine.finished
+        last_ping = self._refresh_last_ping_at
+        try:
+            self.refresh_status_var.set(short)
+            self.refresh_stats_var.set(
+                f"已完成消息 {self._refresh_completed} 次" + (" · 运行中" if running else "")
+            )
+            self.refresh_message_var.set(self._refresh_state_message)
+            self.refresh_last_ping_var.set(
+                "上次尝试：" + (fmt_bjt(last_ping, "%Y-%m-%d %H:%M:%S") if last_ping > 0 else "尚未发送")
+                + self._refresh_reset_hint
+            )
+        except tk.TclError:
+            pass
+        for name in ("refresh_header_dot", "refresh_status_dot"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                try:
+                    widget.configure(fg=color)
+                except tk.TclError:
+                    pass
+        if hasattr(self, "refresh_start_btn"):
+            try:
+                ready = not running and self._refresh_selected_thread is not None and not self._arbiter.blocked
+                self.refresh_start_btn.set_enabled(ready)
+                self.refresh_handoff_btn.set_enabled(ready)
+                self.refresh_stop_btn.set_enabled(running)
+            except tk.TclError:
+                pass
+        self._set_refresh_config_enabled(not running)
+        if hasattr(self, "refresh_open_btn"):
+            try:
+                self.refresh_open_btn.configure(
+                    text=f"5 小时刷新小窗 · {short}" if running else "5 小时刷新小窗"
+                )
+            except tk.TclError:
+                pass
+
+    def _update_refresh_countdown(self, now: float) -> None:
+        if not hasattr(self, "refresh_next_var"):
+            return
+        try:
+            running = self._refresh_engine is not None and not self._refresh_engine.finished
+            if not running:
+                self.refresh_next_var.set("")
+                return
+            data = self._refresh_state_data
+            if self._refresh_state == "sending" and data.get("turn_started_at"):
+                self.refresh_next_var.set(
+                    "唤醒轮次已等待 " + fmt_duration(now - float(data["turn_started_at"]), ceil=False)
+                )
+                return
+            next_at = data.get("next_at")
+            if next_at:
+                self.refresh_next_var.set("下次检查/唤醒 " + fmt_duration(float(next_at) - now))
+            elif self._refresh_state == "waiting_continuation":
+                self.refresh_next_var.set("等待续航任务结束或停止后再继续")
+            else:
+                self.refresh_next_var.set("")
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    def _set_refresh_state_local(self, state: str, message: str, data: dict[str, Any] | None = None) -> None:
+        self._refresh_state = state
+        self._refresh_state_message = message
+        self._refresh_state_data = dict(data or {})
+        self._update_refresh_ui()
+        self._update_refresh_countdown(time.time())
+
+    def _on_refresh_start(self, *, after_weekly: bool = False) -> None:
+        if self._refresh_engine is not None and not self._refresh_engine.finished:
+            return
+        parent = self._refresh_window if self._refresh_window is not None else self.root
+        if self._arbiter.blocked:
+            messagebox.showwarning("轮次结束未确认", self._arbiter.blocked, parent=parent)
+            return
+        if after_weekly and self.engine and not self.engine.finished and not self.weekly_stop_var.get():
+            messagebox.showwarning("周重置结束未启用", "请在主窗启用“周额度重置时结束续航”，再开始周交接。", parent=parent)
+            return
+        thread = self._refresh_selected_thread
+        if thread is None or not thread.get("id"):
+            messagebox.showwarning("请选择刷新聊天", "请先在“刷新聊天”下拉框中选择一个固定聊天。", parent=parent)
+            return
+        thread_id = str(thread.get("id"))
+        thread_title = str(thread.get("title") or "")
+        prompt = self.refresh_prompt_var.get().strip()
+        if not prompt:
+            messagebox.showwarning("唤醒词不能为空", "请填写唤醒词，例如“叮咚鸡”。", parent=parent)
+            if self.refresh_prompt_entry is not None:
+                self.refresh_prompt_entry.focus_set()
+            return
+        if len(prompt) > 2000:
+            messagebox.showwarning("唤醒词过长", "唤醒词请控制在 2000 字以内。", parent=parent)
+            return
+        start_text = normalize_clock_text(self.refresh_start_var.get())
+        end_text = normalize_clock_text(self.refresh_end_var.get())
+        if start_text is None or end_text is None:
+            messagebox.showwarning(
+                "刷新时段格式不正确",
+                "请使用 24 小时制 HH:MM 填写北京时间，例如 06:00 和 09:00。",
+                parent=parent,
+            )
+            return
+        if start_text == end_text:
+            messagebox.showwarning("刷新时段无效", "开始时间和结束时间不能相同。", parent=parent)
+            return
+        continuation_running = self.engine is not None and not self.engine.finished
+        if (
+            continuation_running
+            and self.selected_thread is not None
+            and str(self.selected_thread.get("id")) == thread_id
+        ):
+            messagebox.showwarning(
+                "聊天占用冲突",
+                "刷新任务不能与正在运行的续航任务使用同一个聊天。\n\n"
+                "请选择另一个聊天作为刷新聊天，或先在主窗口停止续航任务。",
+                parent=parent,
+            )
+            return
+        locked = bool(thread.get("locked"))
+        if not locked and self.client is not None and self.client.alive:
+            try:
+                locked = bool(is_thread_writer_locked(thread_id, getattr(self.client, "codex_home", None)))
+            except Exception:
+                locked = False
+        if locked:
+            messagebox.showwarning(
+                "刷新聊天被占用",
+                "这个聊天目前被 Codex 桌面版或另一个任务占用着。\n\n"
+                "请完全退出 Codex 桌面版后再试；如果这个聊天刚被续航任务使用过，"
+                "请换一个聊天，或重启本程序释放旧连接后再试。",
+                parent=parent,
+            )
+            return
+        try:
+            config = RefreshConfig(
+                thread_id=thread_id,
+                thread_title=thread_title,
+                cwd=str(thread.get("cwd") or ""),
+                prompt=prompt,
+                window_start=start_text,
+                window_end=end_text,
+                after_weekly=after_weekly,
+            )
+        except ValueError as exc:
+            messagebox.showwarning("刷新设置不正确", str(exc), parent=parent)
+            return
+        try:
+            checkpoint = self._store.load_ping()
+        except (ValueError, OSError, OverflowError) as exc:
+            messagebox.showwarning("冷却记录异常", f"无法确认上次唤醒时间，已取消启动。{exc}", parent=parent)
+            return
+        if checkpoint is not None:
+            self._refresh_last_ping_at = checkpoint[0]
+        self.refresh_prompt_var.set(prompt)
+        self.refresh_start_var.set(start_text)
+        self.refresh_end_var.set(end_text)
+        self._refresh_active_thread_id = thread_id
+        self._refresh_active_thread_title = thread_title
+        self._refresh_completed = 0
+        self._refresh_last_logged_state = None
+        self._save_settings()
+        self._open_refresh_log()
+        self._refresh_log_line("──────── 开始新的刷新任务 ────────", "info")
+        engine = RefreshEngine(
+            config,
+            lambda event: self._ui_queue.put(("refresh", event)),
+            arbiter=self._arbiter,
+            last_ping_at=self._refresh_last_ping_at,
+            not_before=checkpoint[1] if checkpoint else 0.0,
+            save_ping=self._store.save_ping,
+        )
+        self._refresh_engine = engine
+        self._set_refresh_state_local("starting", "正在启动刷新任务…", {"state": "starting"})
+        self._append_log(f"[刷新任务] {'周重置后接手' if after_weekly else '每日唤醒'}，"
+                         f"每日 {start_text}–{end_text}（北京时间），聊天“{thread_title}”。", "info")
+        try:
+            engine.start()
+        except Exception as exc:
+            self._refresh_engine = None
+            self._set_refresh_state_local("error", f"无法启动刷新任务：{exc}", {"state": "error"})
+            self._refresh_log_line(f"无法启动刷新任务：{exc}", "error")
+            self._close_refresh_log()
+            self._refresh_active_thread_id = None
+            self._update_refresh_ui()
+            self._append_log(f"[刷新任务] 无法启动：{exc}", "error")
+            messagebox.showerror("无法启动刷新任务", f"启动刷新任务失败：{exc}", parent=parent)
+
+    def _on_refresh_stop(self) -> None:
+        engine = self._refresh_engine
+        if engine is None or engine.finished:
+            return
+        engine.request_stop()
+        self._refresh_log_line("已请求停止刷新任务；如正在发送唤醒词，会立即请求中断。", "warning")
+        self._append_log("[刷新任务] 已请求停止；如正在发送唤醒词，会立即请求中断。", "warning")
+        if hasattr(self, "refresh_stop_btn"):
+            try:
+                self.refresh_stop_btn.set_enabled(False)
+            except tk.TclError:
+                pass
+
+    def _on_refresh_event(self, event: dict[str, Any]) -> None:
+        self._record_refresh_log_event(event)
+        kind = event.get("type")
+        if kind == "log":
+            message = str(event.get("message") or "")
+            level = str(event.get("level") or "info")
+            self._refresh_log_line(message, level)
+            self._append_log("[刷新任务] " + message, level if level in ("info", "success", "warning", "error", "reply") else "info")
+        elif kind == "state":
+            state = str(event.get("state") or "error")
+            message = str(event.get("message") or "")
+            self._refresh_state = state
+            self._refresh_state_message = message
+            self._refresh_state_data = dict(event)
+            key = (state, message)
+            if key != self._refresh_last_logged_state:
+                self._refresh_last_logged_state = key
+                level = self.REFRESH_LEVEL_FOR_STATE.get(state, "info")
+                self._refresh_log_line(message, level)
+                self._append_log("[刷新任务] " + message, level)
+            if state in ("stopped", "error"):
+                self._refresh_active_thread_id = None
+                self._close_refresh_log()
+                self._refresh_log_line(
+                    "刷新任务日志已保存：" + (str(self._refresh_log_path) if self._refresh_log_path else "（未写入文件）"),
+                    "info",
+                )
+            self._update_refresh_ui()
+            self._update_refresh_countdown(time.time())
+        elif kind == "last_ping":
+            self._refresh_reset_hint = ""
+            value = event.get("last_ping_at")
+            try:
+                self._refresh_last_ping_at = float(value) if value and float(value) > 0 else 0.0
+            except (TypeError, ValueError):
+                self._refresh_last_ping_at = 0.0
+            self._save_settings()
+            self._update_refresh_ui()
+        elif kind == "ping_ok":
+            reset = event.get("confirmed_reset")
+            self._refresh_reset_hint = (
+                f" · 预计 {fmt_bjt(reset, '%m-%d %H:%M:%S')} 重置" if reset else " · 消息已完成，计时未确认"
+            )
+            try:
+                self._refresh_completed = int(event.get("completed") or self._refresh_completed)
+            except (TypeError, ValueError):
+                pass
+            self._update_refresh_ui()
+
+    def _open_refresh_log(self) -> None:
+        self._close_refresh_log()
+        try:
+            log_dir = self._store.log_dir
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stamp = fmt_bjt(time.time(), "%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
+            self._refresh_log_path = log_dir / f"refresh-{stamp}.jsonl"
+            self._refresh_log_handle = self._refresh_log_path.open("a", encoding="utf-8", buffering=1)
+        except OSError:
+            self._refresh_log_handle = None
+            self._refresh_log_path = None
+
+    def _close_refresh_log(self) -> None:
+        handle = self._refresh_log_handle
+        self._refresh_log_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _record_refresh_log_event(self, event: dict[str, Any]) -> None:
+        handle = self._refresh_log_handle
+        if handle is None:
+            return
+        record = dict(event)
+        record["time_bjt"] = fmt_bjt(float(event.get("at") or time.time()))
+        try:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            handle.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _refresh_log_line(self, message: str, level: str = "info") -> None:
+        widget = getattr(self, "refresh_log_text", None)
+        if widget is None:
+            return
+        text_value = " ".join(str(message).split())
+        stamp = fmt_bjt(time.time(), "%H:%M:%S")
+        try:
+            widget.configure(state="normal")
+            line_count = int(widget.index("end-1c").split(".")[0])
+            if line_count > 360:
+                widget.delete("1.0", "50.0")
+            widget.insert("end", stamp + "  ", ("time",))
+            tag = level if level in ("info", "success", "warning", "error", "reply") else "info"
+            widget.insert("end", text_value + "\n", (tag,))
+            widget.configure(state="disabled")
+            widget.see("end")
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ engine events
     def _record_log_event(self, event: dict[str, Any]) -> None:
@@ -1464,6 +2202,21 @@ class CodexContinueApp:
             "weekly_stop_enabled": bool(self.weekly_stop_var.get()),
             "autonomous_no_approval": bool(self.auto_var.get()),
             "prevent_shutdown": bool(self.prevent_shutdown_var.get()),
+            "refresh_thread_id": (
+                self._refresh_selected_thread.get("id")
+                if self._refresh_selected_thread is not None
+                else self.settings.get("refresh_thread_id")
+            ),
+            "refresh_thread_confirmed": self._refresh_selected_thread is not None,
+            "refresh_prompt": self.refresh_prompt_var.get().strip() or REFRESH_PROMPT,
+            "refresh_window_start": normalize_clock_text(self.refresh_start_var.get()) or REFRESH_WINDOW_START,
+            "refresh_window_end": normalize_clock_text(self.refresh_end_var.get()) or REFRESH_WINDOW_END,
+            "refresh_last_ping_at": float(self._refresh_last_ping_at or 0.0),
+            "refresh_geometry": (
+                self._refresh_window.geometry()
+                if self._refresh_window is not None and self._refresh_window.winfo_exists()
+                else str(self.settings.get("refresh_geometry") or "")
+            ),
         }
         self.settings.update(data)
         try:
@@ -1577,35 +2330,59 @@ class CodexContinueApp:
         if self._closing:
             return
         active = self.engine is not None and not self.engine.finished
-        if active:
+        refresh_active = self._refresh_engine is not None and not self._refresh_engine.finished
+        if active or refresh_active:
+            if active and refresh_active:
+                detail = "自动继续任务和刷新任务仍在进行（或已暂停）。\n\n退出会停止两个任务，并中断正在执行的轮次。"
+            elif active:
+                detail = "自动继续任务仍在进行（或已暂停）。\n\n退出会停止发送并中断正在执行的这一轮。"
+            else:
+                detail = "刷新任务仍在运行（或正在发送唤醒词）。\n\n退出会停止刷新任务，并中断正在执行的唤醒轮次。"
             if not messagebox.askyesno(
                 "退出 Codex 续航助手",
-                "自动继续任务仍在进行（或已暂停）。\n\n退出会停止发送并中断正在执行的这一轮。确定退出吗？",
+                detail + "\n\n确定退出吗？",
                 parent=self.root,
             ):
                 return
-        self._save_settings()
+        if refresh_active and self._refresh_engine is not None:
+            self._refresh_engine.request_stop()
         if active and self.engine is not None:
             self.engine.request_stop()
+        self._save_settings()
         self._closing = True
+        if self._refresh_window is not None:
+            try:
+                self._refresh_window.withdraw()
+            except tk.TclError:
+                pass
         self.root.withdraw()
         self.root.after(20, self._finish_close, time.monotonic() + CLOSE_GRACE_SECONDS)
 
     def _finish_close(self, deadline: float) -> None:
         # 关闭时先给引擎宽限，让它发出 turn/interrupt 并收到 Codex 的结束确认；
         # 只有真正到宽限截止仍没结束时才强制断开 app-server。
-        if self.engine is not None and not self.engine.finished:
-            self.engine.join(0.01)
-            if not self.engine.finished and time.monotonic() < deadline:
+        main_unfinished = self.engine is not None and not self.engine.finished
+        refresh_unfinished = self._refresh_engine is not None and not self._refresh_engine.finished
+        if main_unfinished or refresh_unfinished:
+            if self.engine is not None and not self.engine.finished:
+                self.engine.join(0.01)
+            if self._refresh_engine is not None and not self._refresh_engine.finished:
+                self._refresh_engine.join(0.01)
+            main_unfinished = self.engine is not None and not self.engine.finished
+            refresh_unfinished = self._refresh_engine is not None and not self._refresh_engine.finished
+            if (main_unfinished or refresh_unfinished) and time.monotonic() < deadline:
                 self.root.after(20, self._finish_close, deadline)
                 return
-            if not self.engine.finished:
+            if main_unfinished:
                 if self.client is not None:
                     try:
                         self.client.close()
                     except Exception:
                         pass
                 self.engine.join(0.3)
+            if refresh_unfinished and self._refresh_engine is not None:
+                self._refresh_engine.force_close()
+                self._refresh_engine.join(0.5)
         self._drain_engine_log_on_close()
         if self.client is not None:
             try:
@@ -1614,6 +2391,7 @@ class CodexContinueApp:
                 pass
             self.client = None
         self._close_run_log()
+        self._close_refresh_log()
         self._shutdown_power_guard()
         try:
             self.root.destroy()
@@ -1632,6 +2410,8 @@ class CodexContinueApp:
                     payload = dict(payload)
                     payload["quota"] = payload["quota"].to_dict()
                 self._record_log_event(payload)
+            elif kind == "refresh" and isinstance(payload, dict):
+                self._record_refresh_log_event(payload)
 
 
 def _enable_dpi_awareness() -> None:

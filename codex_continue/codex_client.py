@@ -517,6 +517,7 @@ class CodexClient:
         timeout: float | None = None,
         *,
         should_cancel: Callable[[], bool] | None = None,
+        cancel_after_send: bool = True,
     ) -> Any:
         timeout = self.request_timeout if timeout is None else timeout
         with self._condition:
@@ -540,7 +541,7 @@ class CodexClient:
                 if not self._alive or self._closing:
                     detail = f"：{self._last_error}" if self._last_error else ""
                     raise CodexConnectionError(f"等待 {method} 返回时 Codex app-server 已断开{detail}")
-                if should_cancel is not None and should_cancel():
+                if cancel_after_send and should_cancel is not None and should_cancel():
                     self._abandoned_ids.add(request_id)
                     raise CodexRequestCancelled(method)
                 remain = deadline - time.monotonic()
@@ -589,7 +590,10 @@ class CodexClient:
         should_cancel: Callable[[], bool] | None = None,
     ) -> Any:
         result = self.request("account/rateLimits/read", {}, timeout=timeout, should_cancel=should_cancel)
-        return quota_from_account_response(result, time.time())
+        try:
+            return quota_from_account_response(result, time.time())
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CodexError(f"无法确认实时额度：{exc}") from exc
 
     def list_threads(self, page_limit: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
         """读取普通聊天（不含子代理、默认不含归档）。自动翻页。"""

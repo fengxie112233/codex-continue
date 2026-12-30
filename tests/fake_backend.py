@@ -155,6 +155,7 @@ class FakeClient:
         timeout: float | None = None,
         *,
         should_cancel: Callable[[], bool] | None = None,
+        cancel_after_send: bool = True,
     ) -> Any:
         params = params or {}
         if should_cancel is not None and should_cancel():
@@ -221,7 +222,7 @@ class FakeClient:
                 self.turn_start_waits += 1
                 deadline = self.clock.wall + (timeout or 45.0)
                 while True:
-                    if should_cancel is not None and should_cancel():
+                    if cancel_after_send and should_cancel is not None and should_cancel():
                         raise CodexRequestCancelled("turn/start", sent=True)
                     if self.clock.wall >= deadline:
                         raise CodexTimeoutError("turn/start 超时（模拟）")

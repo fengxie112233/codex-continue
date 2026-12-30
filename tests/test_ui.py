@@ -84,6 +84,7 @@ class UiSmokeTests(unittest.TestCase):
                 except Exception:
                     pass
             self.app._close_run_log()
+            self.app._close_refresh_log()
             self.app._shutdown_power_guard()
             self.root.destroy()
         except Exception:
@@ -216,8 +217,10 @@ class UiSmokeTests(unittest.TestCase):
 
         real_engine = self.ui.ContinueEngine
 
-        def engine_factory(client, config, emit):
-            return real_engine(client, config, emit, now_fn=self.clock.time, mono_fn=self.clock.monotonic)
+        def engine_factory(client, config, emit, **kwargs):
+            return real_engine(
+                client, config, emit, now_fn=self.clock.time, mono_fn=self.clock.monotonic, **kwargs
+            )
 
         with patch.object(self.ui, "ContinueEngine", side_effect=engine_factory):
             app._on_start()
@@ -281,6 +284,146 @@ class UiSmokeTests(unittest.TestCase):
         self.assertTrue(destroyed)
         self.assertGreaterEqual(time.monotonic() - start, 0.06)
         self.assertFalse(self.client.alive)
+
+    def test_missing_refresh_target_cannot_be_replaced_by_catalog(self):
+        app = self.app
+        app.settings["refresh_thread_id"] = app.threads[1]["id"]
+        app.settings["refresh_thread_confirmed"] = False
+        app._open_refresh_window()
+        self.assertIsNone(app._refresh_selected_thread)
+        app.refresh_thread_combo.current(1)
+        app._on_refresh_thread_selected()
+        app._save_settings()
+        self.assertTrue(app._store.load()["refresh_thread_confirmed"])
+        app._apply_catalog([app.threads[0]])
+        self.assertIsNone(app._refresh_selected_thread)
+        self.assertEqual(str(app.refresh_start_btn.cget("state")), "disabled")
+        self.assertEqual(str(app.refresh_handoff_btn.cget("state")), "disabled")
+
+    def test_small_window_action_buttons_do_not_overlap(self):
+        app = self.app
+        app._open_refresh_window()
+        app._refresh_window.geometry("680x620")
+        self.root.update_idletasks()
+        buttons = [app.refresh_start_btn, app.refresh_handoff_btn, app.refresh_stop_btn, app.refresh_hide_btn]
+        for first, second in zip(buttons, buttons[1:]):
+            self.assertLessEqual(first.winfo_x() + first.winfo_width(), second.winfo_x())
+        for button in buttons:
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth()-1)
+            self.assertLessEqual(button.winfo_rooty() - app._refresh_window.winfo_rooty() + button.winfo_height(), 620)
+
+    def test_refresh_window_defaults_priority_guard_and_settings(self):
+        app = self.app
+        app._open_refresh_window()
+        self.root.update_idletasks()
+        self.assertIsNotNone(app._refresh_window)
+        self.assertEqual(app.refresh_prompt_var.get(), "叮咚鸡")
+        self.assertEqual(app.refresh_start_var.get(), "06:00")
+        self.assertEqual(app.refresh_end_var.get(), "09:00")
+        self.assertEqual(len(app.refresh_thread_combo.cget("values")), 2)
+        # 未手选时，任何候选都不能直接成为发送目标。
+        self.assertIsNone(app._refresh_selected_thread)
+        self.assertEqual(str(app.refresh_start_btn.cget("state")), "disabled")
+        self.assertEqual(str(app.refresh_handoff_btn.cget("state")), "disabled")
+        app.refresh_thread_combo.current(1)
+        app._on_refresh_thread_selected()
+        self.assertEqual(str(app.refresh_handoff_btn.cget("state")), "normal")
+        self.assertEqual(app._refresh_selected_thread["id"], "22222222-2222-2222-2222-222222222222")
+        self.assertIn("示例聊天：继续完成测试", app.refresh_thread_var.get())
+
+        class StubRefreshEngine:
+            def __init__(self, config, emit, **kwargs):
+                self.config = config
+                self.emit = emit
+                self.kwargs = kwargs
+                self.finished = False
+                self.started = False
+                self.stop_calls = 0
+
+            def start(self):
+                self.started = True
+
+            def request_stop(self):
+                self.stop_calls += 1
+
+            def join(self, timeout=None):
+                return None
+
+        class ActiveContinuation:
+            finished = False
+
+        # 续航任务正在使用主聊天时，刷新任务不能选同一个聊天。
+        app.engine = ActiveContinuation()
+        app._refresh_selected_thread = app._refresh_threads[0]
+        app.refresh_thread_var.set(app._refresh_thread_label(app._refresh_threads[0]))
+        with patch.object(self.ui.messagebox, "showwarning") as warning:
+            app._on_refresh_start()
+        self.assertTrue(warning.called)
+        self.assertIn("聊天占用冲突", warning.call_args.args[0])
+        self.assertIsNone(app._refresh_engine)
+        app.engine = None
+
+        # 选择另一个聊天后可以正常启动独立刷新任务。
+        app._refresh_selected_thread = app._refresh_threads[1]
+        app.refresh_prompt_var.set("叮咚鸡")
+        app.refresh_start_var.set("06:00")
+        app.refresh_end_var.set("09:00")
+        with patch.object(self.ui, "RefreshEngine", StubRefreshEngine):
+            app._on_refresh_start()
+        stub = app._refresh_engine
+        self.assertIsInstance(stub, StubRefreshEngine)
+        self.assertTrue(stub.started)
+        self.assertFalse(stub.config.after_weekly)
+        self.assertEqual(stub.config.prompt, "叮咚鸡")
+        self.assertEqual((stub.config.window_start, stub.config.window_end), ("06:00", "09:00"))
+        self.assertEqual(stub.config.thread_id, "22222222-2222-2222-2222-222222222222")
+        self.assertEqual(app._refresh_state, "starting")
+        self.assertEqual(str(app.refresh_thread_combo.cget("state")), "disabled")
+        self.assertEqual(str(app.refresh_start_btn.cget("state")), "disabled")
+        self.assertEqual(str(app.refresh_stop_btn.cget("state")), "normal")
+        self.assertEqual(app._store.load()["refresh_thread_id"], "22222222-2222-2222-2222-222222222222")
+        self.assertTrue(app._store.load()["refresh_thread_confirmed"])
+        self.assertTrue(app._refresh_log_path is not None and app._refresh_log_path.exists())
+
+        app._on_refresh_event({"type": "state", "state": "waiting_window", "message": "等待每日刷新时段。", "at": time.time()})
+        self.assertEqual(app._refresh_state, "waiting_window")
+        self.assertEqual(app._refresh_state_message, "等待每日刷新时段。")
+        app._on_refresh_event({"type": "last_ping", "last_ping_at": 1234.5, "status": "sending", "at": time.time()})
+        self.assertEqual(app._refresh_last_ping_at, 1234.5)
+        self.assertEqual(app._store.load()["refresh_last_ping_at"], 1234.5)
+        app._on_refresh_event({"type": "ping_ok", "completed": 1, "at": time.time()})
+        self.assertEqual(app._refresh_completed, 1)
+        app._on_refresh_stop()
+        self.assertEqual(stub.stop_calls, 1)
+        stub.finished = True
+        app._on_refresh_event(
+            {
+                "type": "state",
+                "state": "stopped",
+                "reason_code": "manual_stop",
+                "message": "刷新任务已手动停止。",
+                "at": time.time(),
+            }
+        )
+        self.assertIsNone(app._refresh_active_thread_id)
+        self.assertEqual(str(app.refresh_thread_combo.cget("state")), "readonly")
+        self.assertEqual(str(app.refresh_start_btn.cget("state")), "normal")
+        self.assertEqual(str(app.refresh_stop_btn.cget("state")), "disabled")
+        self.assertTrue(app._refresh_log_path.exists())
+        log_text = app._refresh_log_path.read_text(encoding="utf-8")
+        self.assertIn("ping_ok", log_text)
+        self.assertIn("last_ping", log_text)
+        self.assertIn("manual_stop", log_text)
+        app.weekly_only_btn.invoke()
+        self.assertEqual(app.stop_time_var.get(), 0)
+        self.assertEqual(app.weekly_stop_var.get(), 1)
+        with patch.object(self.ui, "RefreshEngine", StubRefreshEngine):
+            app.refresh_handoff_btn.invoke()
+        self.assertTrue(app._refresh_engine.config.after_weekly)
+        self.assertTrue(app._refresh_engine.started)
+        self.assertEqual(str(app.refresh_handoff_btn.cget("state")), "disabled")
+        app._hide_refresh_window()
+        self.assertEqual(str(app._refresh_window.state()), "withdrawn")
 
 
 if __name__ == "__main__":

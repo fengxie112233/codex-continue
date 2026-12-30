@@ -163,10 +163,7 @@ def quota_from_account_response(result: Any, now: float) -> QuotaSnapshot:
         if isinstance(candidate, dict) and ("primary" in candidate or "secondary" in candidate):
             bucket = candidate
         elif not result.get("rateLimits"):
-            for value in buckets.values():
-                if isinstance(value, dict) and ("primary" in value or "secondary" in value):
-                    bucket = value
-                    break
+            raise ValueError("未找到 Codex 额度分组，不能改用其他产品的额度")
     if bucket is None:
         top = result.get("rateLimits")
         if isinstance(top, dict):

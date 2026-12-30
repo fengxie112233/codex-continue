@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .arbiter import TaskArbiter
 from .codex_client import (
     CodexClient,
     CodexConnectionError,
@@ -84,6 +86,13 @@ def evaluate_gate(
     weekly = quota.weekly
     if five is None:
         return GateDecision(False, "missing_five_hour")
+    if (
+        quota.limit_id != "codex" or five.window_minutes != 300
+        or (weekly is not None and weekly.window_minutes != 10080)
+        or any(not math.isfinite(w.used_percent) or not 0 <= w.used_percent <= 100
+               for w in (five, weekly) if w is not None)
+    ):
+        return GateDecision(False, "unexpected_quota")
     primary_reset = float(five.resets_at) if five.resets_at is not None else None
     weekly_reset = float(weekly.resets_at) if weekly is not None and weekly.resets_at is not None else None
     if quota.ordinary_usage_allowed is not True:
@@ -120,14 +129,21 @@ class WeeklyStopTracker:
         self.baseline_resets_at: int | None = None
         self.seen_consumption = False
         self.restored = False
+        self.spent_week_end: int | None = None
 
-    def observe(self, weekly: RateWindow | None) -> bool:
+    def observe(self, weekly: RateWindow | None, now: float | None = None) -> bool:
         if weekly is None:
             return self.restored
         if self.baseline_resets_at is None and weekly.resets_at is not None:
             self.baseline_resets_at = int(weekly.resets_at)
+        if (now is not None and self.spent_week_end is not None and now >= self.spent_week_end
+                and weekly.resets_at is not None and weekly.resets_at > self.spent_week_end + 86400):
+            # 周边界刚过时别的客户端可能已经使用了新周额度，不能要求恰好读到 0%。
+            self.restored = True
         if weekly.used_percent > 0:
             self.seen_consumption = True
+            if self.spent_week_end is None and weekly.resets_at:
+                self.spent_week_end = weekly.resets_at
         if self.restored:
             return True
         if weekly.used_percent <= 0 and self.seen_consumption:
@@ -137,6 +153,7 @@ class WeeklyStopTracker:
             and self.baseline_resets_at is not None
             and weekly.resets_at is not None
             and int(weekly.resets_at) > self.baseline_resets_at + 60
+            and (now is None or now >= self.baseline_resets_at)
         ):
             self.restored = True
         return self.restored
@@ -245,6 +262,8 @@ def _error_summary(error: dict[str, Any] | None) -> str:
 
 def gate_message(decision: GateDecision, now: float) -> str:
     code = decision.code
+    if code == "unexpected_quota":
+        return "额度分组、窗口时长或用量异常，暂停发送并等待有效的 Codex 额度。"
     if code == "five_hour_exhausted":
         when = fmt_bjt(decision.reset_at, "%m-%d %H:%M:%S") if decision.reset_at else "等待服务端刷新"
         return f"5 小时额度已用完，已停止发送；预计北京时间 {when} 刷新。"
@@ -303,12 +322,14 @@ class ContinueEngine:
         *,
         now_fn: Callable[[], float] = time.time,
         mono_fn: Callable[[], float] = time.monotonic,
+        arbiter: TaskArbiter | None = None,
     ):
         self.client = client
         self.config = config
         self._emit_cb = emit
         self._now = now_fn
         self._mono = mono_fn
+        self._arbiter = arbiter
         self._cv = threading.Condition()
         self._thread: threading.Thread | None = None
         self._started = False
@@ -327,6 +348,7 @@ class ContinueEngine:
         self._original_approval_policy: Any = None
         self._approval_change_notified = False
         self._active_turn_id: str | None = None
+        self._turn_unresolved = False
         self._active_turn_started_at: float | None = None
         self._turn_seq = 0
         self._completed_turns = 0
@@ -341,8 +363,15 @@ class ContinueEngine:
             if self._started:
                 raise RuntimeError("引擎只能启动一次")
             self._started = True
+        if self._arbiter is not None:
+            self._arbiter.begin_continuation()
         self._thread = threading.Thread(target=self._run_guard, name="codex-continue-engine", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            if self._arbiter is not None:
+                self._arbiter.end_continuation()
+            raise
 
     def run_blocking(self) -> None:
         """同步运行（测试使用，界面应调用 start）。"""
@@ -350,6 +379,8 @@ class ContinueEngine:
             if self._started:
                 raise RuntimeError("引擎只能启动一次")
             self._started = True
+        if self._arbiter is not None:
+            self._arbiter.begin_continuation()
         self._run_guard()
 
     def join(self, timeout: float | None = None) -> None:
@@ -427,7 +458,13 @@ class ContinueEngine:
 
     def _observe_quota(self, quota: QuotaSnapshot) -> bool:
         self._last_quota = quota
-        return self._weekly.observe(quota.weekly)
+        if evaluate_gate(quota, True).code in ("unexpected_quota", "missing_five_hour"):
+            return self._weekly.restored
+        return self._weekly.observe(quota.weekly, now=self._now())
+
+    def _week_due(self) -> bool:
+        end = self._weekly.spent_week_end
+        return bool(self.config.stop_on_weekly_full and end is not None and self._now() >= end)
 
     def _quota_probe_delay(self, default: float) -> float:
         """在不晚于周额度预计重置点（加宽限）+2 秒时主动探测一次。
@@ -533,6 +570,19 @@ class ContinueEngine:
             final_message = f"程序内部错误：{type(exc).__name__}: {exc}"
             final_extra = {}
         finally:
+            if self._arbiter is not None:
+                if self._turn_unresolved:
+                    self._arbiter.block("续航轮次结束未确认，请核对聊天后重新打开助手。")
+                    self._log(f"中止交接。原停止信息为 {final_message}", "warning")
+                    if self._active_turn_id and self.client.alive:
+                        try:
+                            self.client.close()
+                        except Exception:
+                            pass
+                    final_state, final_reason, final_message = "error", "turn_unconfirmed", self._arbiter.blocked
+                self._arbiter.end_continuation(
+                    weekly_reset=final_state == "ended" and final_reason == "weekly_full" and not self._is_stopped()
+                )
             self._active_turn_id = None
             self._last_error = final_message if final_state == "error" else None
             event = {
@@ -560,8 +610,9 @@ class ContinueEngine:
             "结束条件："
             + ("北京时间 " + fmt_bjt(cfg.stop_at) if cfg.stop_at is not None else "")
             + ("；" if cfg.stop_at is not None and cfg.stop_on_weekly_full else "")
-            + ("周可用额度恢复至 100%（消耗后生效）" if cfg.stop_on_weekly_full else "")
+            + ("周额度重置" if cfg.stop_on_weekly_full else "")
         )
+        self._wait_for_priority_gate()
         self._ensure_resumed()
 
         while True:
@@ -581,6 +632,12 @@ class ContinueEngine:
                 continue
             self._check_fixed_deadline()
             self._check_weekly_full()
+            if self._week_due():
+                delay = 3 if self._now() - self._weekly.spent_week_end < 180 else 30
+                self._set_state("waiting_quota", "已到预计周重置时间，暂停续发并等待服务端确认…",
+                                next_at=self._now() + delay, gate_code="weekly_boundary")
+                self._wait_retry(self._mono() + delay, key="weekly_boundary")
+                continue
             decision = evaluate_gate(
                 quota,
                 cfg.stop_on_weekly_full,
@@ -660,7 +717,7 @@ class ContinueEngine:
         if self.config.stop_on_weekly_full and self._weekly.restored:
             self._abort(
                 "weekly_full",
-                "周可用额度已恢复到 100%，按结束条件自动停止，未再发送新消息。",
+                "已确认周额度重置，续航结束。已启动的刷新小窗将按北京时间设定时段检查。",
             )
 
     def _weekly_check_point(self) -> None:
@@ -668,7 +725,7 @@ class ContinueEngine:
             raise _RunTerminated(
                 "ended",
                 "weekly_full",
-                "周可用额度已恢复到 100%，按结束条件自动停止，未再发送新消息。",
+                "已确认周额度重置，续航结束。已启动的刷新小窗将按北京时间设定时段检查。",
             )
 
     def _hold_from_last_quota(self) -> float:
@@ -689,6 +746,17 @@ class ContinueEngine:
         raise _RunTerminated("stopped" if reason_code == "manual_stop" else "ended", reason_code, message)
 
     # ------------------------------------------------------------------ resume thread
+    def _wait_for_priority_gate(self) -> None:
+        """续航任务优先：如果刷新任务正在发送唤醒轮次，等它让位后再继续。"""
+        arbiter = self._arbiter
+        if arbiter is None:
+            return
+        if arbiter.wait_until_refresh_idle(self._control_cancel_requested):
+            if arbiter.blocked:
+                raise _FatalRunError("turn_unconfirmed", arbiter.blocked)
+            return
+        self._raise_if_control_cancelled()
+
     def _ensure_resumed(self) -> None:
         # 先在完全不改审批策略的前提下恢复并校验，避免选错/忙碌的聊天被先改设置。
         params: dict[str, Any] = {"threadId": self.config.thread_id, "excludeTurns": True}
@@ -1048,12 +1116,15 @@ class ContinueEngine:
         self._raise_if_stopped()
         self._check_fixed_deadline()
         self._check_weekly_full()
+        self._wait_for_priority_gate()
         # 清除之前可能残留的交互请求标记。
         self.client.take_interactive_request()
         previous_latest_turn_id = self._thread_idle_preflight()
         self._raise_if_stopped()
         self._check_fixed_deadline()
         self._check_weekly_full()
+        if self._week_due():
+            return {}
         self._turn_seq += 1
         seq = self._turn_seq
         client_message_id = str(uuid.uuid4())
@@ -1065,11 +1136,13 @@ class ContinueEngine:
         }
         if cfg.autonomous_no_approval:
             params["approvalPolicy"] = "never"
+        self._turn_unresolved = True
         try:
             result = self.client.request(
                 "turn/start", params, timeout=45.0, should_cancel=self._control_cancel_requested
             )
         except CodexRequestCancelled as exc:
+            self._turn_unresolved = exc.sent
             if exc.sent:
                 self._close_after_unconfirmed_turn_start(seq)
             self._raise_if_control_cancelled()
@@ -1087,6 +1160,7 @@ class ContinueEngine:
                 f"发送第 {seq} 轮时等待响应超时（{exc}）。为避免留下无人管理的轮次或重复发送，已断开本工具的 Codex 连接并停止任务；请点击“刷新数据”重连，并到 Codex 查看该聊天后再决定是否重新开始。",
             ) from exc
         except CodexRPCError as exc:
+            self._turn_unresolved = False
             lowered = str(exc).lower()
             if "active writer" in lowered or "already has an active" in lowered:
                 raise _FatalRunError(
@@ -1133,7 +1207,8 @@ class ContinueEngine:
         self._active_turn_id = str(turn_id)
         self._active_turn_started_at = turn_request_started_at
         # 核对期间可能到了固定截止或点击了停止；此时已确认是本工具的轮次，可安全中断。
-        self._raise_if_stopped()
+        if self._is_stopped():
+            self._abort("manual_stop", "已手动停止，并已中断当前轮。")
         self._check_fixed_deadline()
         self._check_weekly_full()
         self._set_state(
@@ -1145,6 +1220,7 @@ class ContinueEngine:
         )
         self._log(f"已发送第 {seq} 轮指令（{len(cfg.prompt)} 字）。")
         completed = self._wait_for_active_turn(seq, str(turn_id))
+        self._turn_unresolved = False
         self._active_turn_id = None
         return completed
 
@@ -1161,10 +1237,16 @@ class ContinueEngine:
             if self.config.stop_on_weekly_full and self._weekly.restored:
                 self._abort(
                     "weekly_full",
-                    "周可用额度已恢复到 100%，已中断当前轮并按结束条件停止。",
+                    "已确认周额度重置，已中断当前轮并结束续航。",
                 )
             if self._is_stopped():
                 self._abort("manual_stop", "已手动停止，并已中断当前轮，未再发送新消息。")
+            if self._week_due():
+                self._set_state("stopping", "已到预计周重置时间，先结束旧轮次再核实周额度…")
+                self._interrupt_active_turn(turn_id)
+                if self._turn_unresolved:
+                    raise _FatalRunError("turn_unconfirmed", "续航轮次结束未确认，已停止交接。")
+                return {}
             if self._is_pause_requested() and not pause_announced:
                 pause_announced = True
                 self._pause_announced = True
@@ -1184,12 +1266,14 @@ class ContinueEngine:
             if self.config.stop_on_weekly_full and self._weekly.restored:
                 self._abort(
                     "weekly_full",
-                    "周可用额度已恢复到 100%，已中断当前轮并按结束条件停止。",
+                    "已确认周额度重置，已中断当前轮并结束续航。",
                 )
             if self._mono() >= next_quota_refresh:
                 next_quota_refresh = self._mono() + self._quota_probe_delay(ACTIVE_QUOTA_POLL_SECONDS)
                 try:
-                    quota = self.client.read_rate_limits(should_cancel=self._control_cancel_requested)
+                    quota = self.client.read_rate_limits(
+                        should_cancel=lambda: self._control_cancel_requested() or self._week_due()
+                    )
                 except CodexRequestCancelled:
                     # 回到循环顶部立即处理停止/固定截止/周恢复，不等待慢 RPC 返回。
                     continue
@@ -1203,7 +1287,7 @@ class ContinueEngine:
                     if self.config.stop_on_weekly_full and self._weekly.restored:
                         self._abort(
                             "weekly_full",
-                            "周可用额度已恢复到 100%，已中断当前轮并按结束条件停止。",
+                            "已确认周额度重置，已中断当前轮并结束续航。",
                         )
 
     def _interrupt_active_turn(self, turn_id: str) -> None:
@@ -1231,6 +1315,7 @@ class ContinueEngine:
                     turn = params.get("turn") or {}
                     if params.get("threadId") == thread_id and turn.get("id") == turn_id:
                         self._active_turn_id = None
+                        self._turn_unresolved = False
                         self._log("当前轮已确认中断/结束。", "info")
                         return
             if not alive:
